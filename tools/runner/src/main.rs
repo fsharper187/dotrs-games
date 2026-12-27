@@ -1,0 +1,191 @@
+#![no_std]
+#![no_main]
+#![forbid(unsafe_code)]
+#![allow(non_snake_case)]
+#![windows_subsystem = "console"]
+
+extern crate alloc;
+
+mod audit;
+mod wsl;
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use dotrs::System::Console;
+use dotrs::System::Environment;
+use dotrs::System::IO::{Directory, File, Path, PathBuf};
+
+use crate::audit::SourceAuditSummary;
+use crate::wsl::{
+    SampleRunMetrics, format_secs, load_wsl_config, run_local_sample, run_wsl_sample,
+};
+
+const MAX_ROOT_SEARCH_DEPTH: usize = 8;
+
+/// 実行バイナリに対するネイティブ動的リンク監査区分。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkAuditPolicy {
+    /// `dotrs-audio` を使用するオフラインゲームバイナリ。
+    /// - 禁止 8 ライブラリ: 全 3 環境で 0 件必須。
+    /// - 許可インポート: Windows は `KERNEL32.dll` / `ole32.dll` のみ、Linux は `libc`（および動的ローダ）のみ。
+    AudioOffline,
+}
+
+/// ランナーが巡回検証する 1 ゲームサンプルの定義。
+pub struct SampleSpec {
+    pub name: &'static str,
+    pub rel_dir: &'static str,
+    pub bin_name: &'static str,
+    pub link_policy: LinkAuditPolicy,
+}
+
+const SAMPLES: [SampleSpec; 1] = [SampleSpec {
+    name: "dotrs-tetris",
+    rel_dir: "samples/dotrs-tetris",
+    bin_name: "dotrs-tetris",
+    link_policy: LinkAuditPolicy::AudioOffline,
+}];
+
+fn search_repo_root(start: Path<'_>) -> Option<PathBuf> {
+    let mut cur: Option<Path<'_>> = Some(start);
+    for _ in 0..MAX_ROOT_SEARCH_DEPTH {
+        let p = cur?;
+        let runner_manifest = p.join("tools").join("runner").join("Cargo.toml");
+        let samples_dir = p.join("samples");
+        if File::exists(&runner_manifest) && Directory::exists(&samples_dir) {
+            return Some(p.to_path_buf());
+        }
+        cur = p.parent();
+    }
+    None
+}
+
+fn resolve_repo_root() -> Result<PathBuf, String> {
+    if let Ok(cwd) = Environment::current_dir()
+        && let Some(found) = search_repo_root(cwd.as_path())
+    {
+        return Ok(found);
+    }
+    if let Ok(exe) = Environment::current_exe()
+        && let Some(found) = search_repo_root(exe.as_path())
+    {
+        return Ok(found);
+    }
+    Err(String::from(
+        "dotrs-games リポジトリルートを解決できませんでした",
+    ))
+}
+
+fn select_samples(filters: &[String]) -> Result<Vec<&'static SampleSpec>, String> {
+    if filters.is_empty() {
+        return Ok(SAMPLES.iter().collect());
+    }
+    let mut selected: Vec<&'static SampleSpec> = Vec::new();
+    for name in filters {
+        let Some(spec) = SAMPLES.iter().find(|s| s.name == name.as_str()) else {
+            return Err(format!("未知のサンプル名が指定されました: {name}"));
+        };
+        if !selected.iter().any(|s| s.name == spec.name) {
+            selected.push(spec);
+        }
+    }
+    Ok(selected)
+}
+
+fn print_summary(results: &[SampleRunMetrics], audit_summary: &SourceAuditSummary) {
+    Console::write_line("");
+    Console::write_line("=== 全環境ビルド・E2E テスト・動的リンク監査サマリー ===");
+    for r in results {
+        Console::write_line(&format!(
+            "  [PASS] {} | {} ({:>2} 件) : bin {} 秒 | tests {} 秒 | run {} 秒 | libs {} 件",
+            r.sample_name,
+            r.env_label,
+            r.pass_count,
+            format_secs(r.bin_build_ms),
+            format_secs(r.tests_build_ms),
+            format_secs(r.test_run_ms),
+            r.imported_libs.len()
+        ));
+    }
+    Console::write_line(&format!(
+        "  [PASS] ソース品質監査: {} ファイル / .rs {} 件 / 最大 {} 行 ({})",
+        audit_summary.total_files_checked,
+        audit_summary.rs_files.len(),
+        audit_summary.max_rs_lines,
+        audit_summary.max_rs_path
+    ));
+    Console::write_line("");
+    Console::write_line("=== .rs ファイル別行数一覧 ===");
+    for (path, lines) in &audit_summary.rs_files {
+        Console::write_line(&format!("  {lines:>4} 行 : {path}"));
+    }
+    Console::write_line("");
+    Console::write_line("すべての検証・リンク監査・ソース品質監査が正常に完了しました。");
+}
+
+fn run_all() -> Result<(), String> {
+    let raw_args: Vec<String> = Environment::args().into_iter().skip(1).collect();
+    let repo_root = resolve_repo_root()?;
+    let selected = select_samples(&raw_args)?;
+    let audit_summary = audit::run_source_quality_audit(&repo_root)?;
+    let mut results: Vec<SampleRunMetrics> = Vec::new();
+
+    if Environment::is_windows() {
+        let cfg = load_wsl_config(&repo_root);
+        let deb_label = format!("WSL Debian glibc ({})", cfg.primary_distro);
+        let alp_label = format!("WSL Alpine musl ({})", cfg.musl_distro);
+
+        for sample in selected {
+            Console::write_line(&format!(
+                "\n=== [Stage 1/3] Windows MSVC / {} ===",
+                sample.name
+            ));
+            results.push(run_local_sample("Windows MSVC", &repo_root, sample, true)?);
+
+            Console::write_line(&format!(
+                "\n=== [Stage 2/3] {} / {} ===",
+                deb_label, sample.name
+            ));
+            results.push(run_wsl_sample(
+                &cfg.primary_distro,
+                &deb_label,
+                cfg.has_env_file,
+                &repo_root,
+                sample,
+            )?);
+
+            Console::write_line(&format!(
+                "\n=== [Stage 3/3] {} / {} ===",
+                alp_label, sample.name
+            ));
+            results.push(run_wsl_sample(
+                &cfg.musl_distro,
+                &alp_label,
+                cfg.has_env_file,
+                &repo_root,
+                sample,
+            )?);
+        }
+    } else {
+        for sample in selected {
+            Console::write_line(&format!("\n=== [Linux Native] {} ===", sample.name));
+            results.push(run_local_sample("Linux Native", &repo_root, sample, false)?);
+        }
+    }
+
+    print_summary(&results, &audit_summary);
+    Ok(())
+}
+
+fn runner_main() -> i32 {
+    match run_all() {
+        Ok(()) => 0,
+        Err(msg) => {
+            Console::write_error_line(&format!("FAIL: {msg}"));
+            1
+        }
+    }
+}
+
+dotrs::entry!(runner_main);
