@@ -40,12 +40,20 @@ pub struct SampleSpec {
     pub link_policy: LinkAuditPolicy,
 }
 
-const SAMPLES: [SampleSpec; 1] = [SampleSpec {
-    name: "dotrs-tetris",
-    rel_dir: "samples/dotrs-tetris",
-    bin_name: "dotrs-tetris",
-    link_policy: LinkAuditPolicy::AudioOffline,
-}];
+const SAMPLES: [SampleSpec; 2] = [
+    SampleSpec {
+        name: "dotrs-tetris",
+        rel_dir: "samples/dotrs-tetris",
+        bin_name: "dotrs-tetris",
+        link_policy: LinkAuditPolicy::AudioOffline,
+    },
+    SampleSpec {
+        name: "dotrs-snake",
+        rel_dir: "samples/dotrs-snake",
+        bin_name: "dotrs-snake",
+        link_policy: LinkAuditPolicy::AudioOffline,
+    },
+];
 
 fn search_repo_root(start: Path<'_>) -> Option<PathBuf> {
     let mut cur: Option<Path<'_>> = Some(start);

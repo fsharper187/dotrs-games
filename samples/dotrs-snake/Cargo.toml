@@ -1,0 +1,40 @@
+[package]
+name = "dotrs-snake"
+version = "0.1.0"
+edition = "2024"
+license = "MITNC-1.0 OR Commercial"
+autotests = false
+
+[[bin]]
+name = "dotrs-snake"
+path = "src/main.rs"
+test = false
+doctest = false
+bench = false
+
+[[test]]
+name = "main"
+path = "tests/main.rs"
+harness = false
+
+[profile.dev]
+panic = "abort"
+debug = false
+
+[profile.test]
+debug = false
+
+[profile.release]
+panic = "abort"
+debug = false
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = "symbols"
+
+[dependencies]
+dotrs = { path = "../../../dotrs/crates/dotrs", default-features = false, features = ["standalone-runtime"] }
+dotrs-audio = { path = "../../../dotrs-audio/crates/dotrs-audio", default-features = false }
+
+[dev-dependencies]
+dotrs = { path = "../../../dotrs/crates/dotrs", default-features = false, features = ["standalone-runtime", "process"] }
